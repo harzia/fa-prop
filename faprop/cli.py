@@ -10,7 +10,6 @@ import torch
 
 from .data import EQUATIONS, Dataset, DataSpec, generate
 from .experiments import fit, make_trial, score_trial, validate_data, write_report
-from .funcattn import attention_size
 from .models import BASELINES, VARIANTS, build_model
 from .networks import count
 from .solvers import SOLVERS
@@ -25,32 +24,10 @@ SUITES = {
 
 def add_models(p):
     p.add_argument("--models", nargs="+", choices=ALL_MODELS)
-    p.add_argument(
-        "--modes", type=int, default=17, help="state basis size for the propagator"
-    )
-    p.add_argument(
-        "--fa-impl",
-        choices=("funcattn", "legacy"),
-        default="funcattn",
-        help="upstream-style adaptive layers or the original v0.1 implementation",
-    )
-    p.add_argument("--fa-heads", type=int, help="heads per layer (1 in 1D, 8 in 2D)")
-    p.add_argument(
-        "--fa-basis",
-        type=int,
-        help="adaptive basis functions per head, independent of --modes",
-    )
+    p.add_argument("--modes", type=int, default=17)
     p.add_argument(
         "--params", type=int, default=16384, help="exact trainable real scalar count"
     )
-
-
-def attention_options(args):
-    return {
-        "fa_impl": args.fa_impl,
-        "fa_heads": args.fa_heads,
-        "fa_basis": args.fa_basis,
-    }
 
 
 def add_runtime(p):
@@ -169,7 +146,6 @@ def plan(args, spec):
             batch=args.batch,
             lr=args.lr,
             validate_every=args.validate_every,
-            **attention_options(args),
         )
         if cfg not in trials:
             trials.append(cfg)
@@ -211,17 +187,10 @@ def sweep_grid(args, train):
         )
 
 
-def audit(names, dim, modes, params, varying, **options):
-    if options["fa_impl"] == "funcattn":
-        size = attention_size(dim, params, options["fa_heads"], options["fa_basis"])
-        print(
-            f"FuncAttn   width={size.width}  heads={size.heads}  adaptive basis/head={size.basis}  state modes={modes}"
-        )
-    else:
-        print(f"Legacy attention   modes={modes}")
+def audit(names, dim, modes, params, varying):
     print("model  parameters  tuned hidden widths   third bias   counts by component")
     for name in names:
-        model = build_model(name, dim, modes, params, varying, **options)
+        model = build_model(name, dim, modes, params, varying)
         parts = {key: count(module) for key, module in model.named_children()}
         parts.update(
             {key: p.numel() for key, p in model.named_parameters(recurse=False)}
@@ -244,12 +213,7 @@ def run(args):
         return
     if args.command == "count":
         audit(
-            args.models or ALL_MODELS,
-            args.dim,
-            args.modes,
-            args.params,
-            args.varying,
-            **attention_options(args),
+            args.models or ALL_MODELS, args.dim, args.modes, args.params, args.varying
         )
         return
 
@@ -270,7 +234,6 @@ def run(args):
             args.modes,
             args.params,
             data.spec.varying,
-            **attention_options(args),
         )
         paths = (fit(trial, data, args.out, device) for trial in trials)
         grid = None

@@ -12,7 +12,6 @@ from pathlib import Path
 import torch
 
 from .data import Dataset
-from .funcattn import attention_size
 from .models import BASELINES, VARIANTS, build_model
 from .networks import count
 from .solvers import SOLVERS, calls_per_step
@@ -33,16 +32,12 @@ class Trial:
     batch: int
     lr: float
     validate_every: int
-    fa_impl: str = "funcattn"
-    fa_heads: int | None = None
-    fa_basis: int | None = None
 
     @property
     def slug(self):
         return (
             f"{self.model}-{self.method}-m{self.m}-k{self.steps}-n{self.size}"
             f"-r{self.resolution}-p{self.params}-s{self.seed}"
-            f"-{self.fa_impl}-h{self.fa_heads or 'auto'}-b{self.fa_basis or 'auto'}"
         )
 
     def nfe(self):
@@ -94,16 +89,9 @@ def check_grid(cfg, spec):
 def initialize(cfg, spec, device):
     check_grid(cfg, spec)
     torch.manual_seed(cfg.seed)
-    return build_model(
-        cfg.model,
-        spec.dim,
-        cfg.modes,
-        cfg.params,
-        spec.varying,
-        fa_impl=cfg.fa_impl,
-        fa_heads=cfg.fa_heads,
-        fa_basis=cfg.fa_basis,
-    ).to(device)
+    return build_model(cfg.model, spec.dim, cfg.modes, cfg.params, spec.varying).to(
+        device
+    )
 
 
 def predict(model, data, cfg, horizon, diagnostics=False):
@@ -274,8 +262,7 @@ def load_trial(path, data, device):
     saved = torch.load(path, map_location="cpu", weights_only=True)
     if saved["dataset"] != asdict(data.spec):
         raise ValueError(f"{path} and reference dataset specifications differ")
-    # Checkpoints created before 0.2 stored no implementation identifier.
-    cfg = Trial(**{"fa_impl": "legacy", **saved["trial"]})
+    cfg = Trial(**saved["trial"])
     model = initialize(cfg, data.spec, device)
     if saved["param_count"] != count(model):
         raise ValueError("Checkpoint and model parameter budgets differ")
@@ -288,12 +275,6 @@ def score_trial(path, data, device, grid=None):
     """Evaluate the same frozen weights for every requested (resolution,K,m)."""
     model, train, best_update = load_trial(path, data, device)
     settings = [(train, False)] if grid is None else grid(train)
-    uses_layer = train.model in ("0", "B", "C", "E", "F", "G", "FA")
-    size = (
-        attention_size(data.spec.dim, train.params, train.fa_heads, train.fa_basis)
-        if uses_layer and train.fa_impl == "funcattn"
-        else None
-    )
     for cfg, irregular in settings:
         check_grid(cfg, data.spec)
         if irregular and cfg.model in ("SSNO", "FNO"):
@@ -311,10 +292,6 @@ def score_trial(path, data, device, grid=None):
                 model=cfg.model,
                 params=train.params,  # count was checked before freezing the weights
                 modes=cfg.modes,
-                fa_impl=cfg.fa_impl,
-                fa_heads=size.heads if size else None,
-                fa_basis=size.basis if size else None,
-                fa_width=size.width if size else None,
                 size=cfg.size,
                 seed=cfg.seed,
                 updates=cfg.updates,

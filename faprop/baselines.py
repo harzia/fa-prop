@@ -10,7 +10,6 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .funcattn import FunctionalBlock, attention_mesh
 from .networks import add_context, correspondence, matched_mlp, mlp
 from .spatial import frequencies
 
@@ -38,7 +37,7 @@ class FourierLayer(nn.Module):
         return F.gelu(self.skip(z) + z.mean(1, keepdim=True) @ self.dc + modes)
 
 
-class LegacyFunctionalLayer(nn.Module):
+class FunctionalLayer(nn.Module):
     """Adaptive soft basis with a regularized query/key correspondence."""
 
     def __init__(self, width, modes):
@@ -61,10 +60,9 @@ class LegacyFunctionalLayer(nn.Module):
 class Direct(nn.Module):
     """Two-block FNO and FA reference steppers operating on field samples."""
 
-    def __init__(self, name, dim, modes, budget, varying, size):
+    def __init__(self, name, dim, modes, budget, varying):
         super().__init__()
         self.name, self.varying = name, varying
-        self.adaptive = name == "FA" and size is not None
         self.inputs = 1 + 2 * dim + int(varying)
         if name == "FNO":
             pairs = modes // 2
@@ -73,14 +71,9 @@ class Direct(nn.Module):
                 "freq", torch.tensor(frequencies(dim, pairs), dtype=torch.float32)
             )
             self.blocks = nn.ModuleList(FourierLayer(width, pairs) for _ in range(2))
-        elif self.adaptive:
-            width = size.width
-            self.blocks = nn.ModuleList(FunctionalBlock(dim, size) for _ in range(2))
         else:
             width = max(4, math.isqrt(budget) // 7)
-            self.blocks = nn.ModuleList(
-                LegacyFunctionalLayer(width, modes) for _ in range(2)
-            )
+            self.blocks = nn.ModuleList(FunctionalLayer(width, modes) for _ in range(2))
         self.lift = nn.Linear(self.inputs, width)
         self.readout = matched_mlp(self, width, 1, budget)
 
@@ -89,8 +82,6 @@ class Direct(nn.Module):
         if self.name == "FNO":
             phase = x @ self.freq.T
             trig = (math.sqrt(2) * phase.cos(), math.sqrt(2) * phase.sin())
-        if self.adaptive:
-            geometry = attention_mesh(x)
         u = u0.unsqueeze(-1)
         path = []
         for _ in range(steps):
@@ -98,12 +89,7 @@ class Direct(nn.Module):
                 add_context(torch.cat([u, pos], -1), nu if self.varying else None)
             )
             for layer in self.blocks:
-                if self.name == "FNO":
-                    z = layer(z, trig)
-                elif self.adaptive:
-                    z = layer(z, geometry)
-                else:
-                    z = layer(z)
+                z = layer(z, trig) if self.name == "FNO" else layer(z)
             u = u + h * self.readout(z)
             path.append(u.squeeze(-1))
         return torch.stack(path, 1), None
@@ -169,7 +155,7 @@ class SpectralIF(nn.Module):
         return torch.stack(path, 1), None
 
 
-def baseline(name, dim, modes, budget, varying, size):
+def baseline(name, dim, modes, budget, varying):
     if name == "SSNO":
         return SpectralIF(dim, budget, varying)
-    return Direct(name, dim, modes, budget, varying, size)
+    return Direct(name, dim, modes, budget, varying)

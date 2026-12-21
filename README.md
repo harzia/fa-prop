@@ -34,63 +34,17 @@ $$
 \dot c= A c + F_\theta(c).
 $$
 
-### Two different roles for a basis
-
-**State basis.** The columns of $\Phi(x)$ are learned mixtures of continuous Fourier functions, orthonormalized against the uniform spatial measure. This single basis gives the generator a consistent meaning across trajectories, time steps, Picard iterations and input grids. Weighted least squares projects the input field into this basis. The optional local MLP sees the reconstructed field and its analytic spatial gradient.
-
-**Attention basis.** By default, the nonlinear FA branch uses the authors' adaptive basis construction. A lift maps the field, gradient, periodic coordinates and optional system coefficient to hidden features $X$. On every evaluation of the nonlinear field, each head predicts a soft assignment of every point to $g$ basis functions. For one head on equal-volume samples,
+The basis is a trainable mixture of continuous real Fourier functions, orthonormalized against the uniform spatial measure. The same basis is used across trajectories, time steps and meshes. Input fields are projected by weighted least squares. A shared local MLP consumes the reconstructed field and its analytic spatial gradient. The functional attention (FA) branch computes the signed correspondence
 
 $$
-P=\operatorname{softmax}_g(L(X)/\tau),\qquad
-T_j=\frac{\sum_i P_{ij}V_{\rm in}(X)_i}{\sum_i P_{ij}+10^{-5}}.
+C(c)=\widetilde Q\widetilde K^\top
+(\widetilde K\widetilde K^\top+\lambda I)^{-1},
+\qquad F_{\rm FA}(c)=C(c)\widetilde V.
 $$
 
-The temperature is learned per head and clamped to $[0.1,5]$. Separate bias-free maps of the pooled features $T$ generate $Q,K,V$. The signed correspondence uses the authors' dual solve with $a=\operatorname{sigmoid}(\alpha)$,
+The tildes denote projections of pointwise feature networks into the same basis. Queries and keys also see continuous periodic coordinates. We use a linear solve with $\lambda=0.02$. With both branches enabled, $F_\theta=F_{\rm FA}+F_{\rm local}$.
 
-$$
-C=s\,Q\left((1-a)K^\top K+aI\right)^{-1}K^\top,\qquad
-Y=P(CV).
-$$
-
-The Burgers layer uses $s=1$. The Navier–Stokes experiment uses $s=1/2$. The solve has size equal to the feature dimension per head. Heads are concatenated and projected back to a field. In the propagator this field is then projected into the **state basis** before applying the time-stepping weights. The nonlinear force can therefore change where it attends without changing the meaning of the current state coefficients.
-
-The linear generator comes from a single matrix $M$ with $S=(M+M^\top)/2$ and $A=(M-M^\top)/2-SS^\top$. This makes the **linear** flow non-expansive. Nonlinear rollouts and Picard convergence still need to be checked. D and E form $M$ once per rollout with a learned dual solve on coefficient-space queries and keys produced from the known system coefficient. This is a conditioning experiment, separate from the adaptive spatial attention inside the nonlinear branch.
-
-### Fidelity to FUNCATTN
-
-[Our layer](faprop/funcattn.py) adapts two [MIT-licensed](faprop/FUNCATTN_LICENSE.txt) layers from Jiefang Xiao's [FUNCATTN](https://github.com/xjffff/FUNCATTN/tree/e7daa0f71633f9881a23f40f80f20b23928ab5d6). Both the standalone FA baseline and the proposed nonlinear FA use the same implementation.
-
-| At 16,384 parameters | 1D | 2D |
-| --- | --- | --- |
-| Upstream source | [Burgers](https://github.com/xjffff/FUNCATTN/blob/e7daa0f71633f9881a23f40f80f20b23928ab5d6/Burgers-Super-Res/model/simple_transformer.py#L14-L70) | [Structured mesh](https://github.com/xjffff/FUNCATTN/blob/e7daa0f71633f9881a23f40f80f20b23928ab5d6/PDE-StandardBenchmark/model/Functional_attention.py#L6-L73) |
-| Feature and assignment paths | Separate linear maps with a position channel | Separate 3 by 3 convolutions |
-| Heads | 1 | 8 |
-| Adaptive basis functions per head | 64 | 32 |
-| Embedding width in this study | 22 | 16 |
-| Regularizer | Per head | Shared within layer, [solve_half enabled](https://github.com/xjffff/FUNCATTN/blob/e7daa0f71633f9881a23f40f80f20b23928ab5d6/PDE-StandardBenchmark/exp_ns.py#L103-L115) |
-
-The core layers accept the original attention state dictionaries at matching dimensions. The surrounding networks use the study's exact parameter budget, two blocks for the standalone baseline, scalar inputs and a rollout loss. This is a port of the attention operations. It does not reproduce the authors' full benchmark training or checkpoints.
-
-The set of 2D cells is reconstructed once from coordinates for square grids and stratified jitter. Permutations are undone after the convolution. On unstructured clouds without one point per cell, each point uses the center tap of the same convolution and global attention remains active. Custom quadrature weights also enter the pooling sums. These mesh extensions are specific to FA-Prop.
-
-```bash
-# Keep state rank fixed while varying the nonlinear attention
-fa-prop count --models C FA --modes 17 --fa-heads 4 --fa-basis 32
-fa-prop count --models C FA --fa-impl legacy
-```
-
-Use the same flags on `train`. The default `--fa-impl funcattn` caps the basis count at $\lfloor\sqrt{\mathrm{budget}}/2\rfloor$ for small budgets unless specified explicitly. The smoke profile uses 32 basis functions per head. `--fa-impl legacy` retains the earlier shared-basis nonlinear map and simplified FA baseline. Old checkpoints load in this mode automatically. Each run records the implementation and attention dimensions in the scores. Use separate output directories when comparing implementations to keep both reports.
-
-#### Optional upstream verification
-
-With FA-Prop installed, the following script loads both reference attention layers from a trusted checkout. It transfers identical weights, uses the same features and compares outputs and gradients for every input feature and trainable parameter in float64. Normal training and testing need no external checkout.
-
-```bash
-python -m pip install einops
-git clone https://github.com/xjffff/FUNCATTN.git ../FUNCATTN
-git -C ../FUNCATTN checkout e7daa0f71633f9881a23f40f80f20b23928ab5d6
-python scripts/verify_funcattn.py ../FUNCATTN
-```
+A single matrix $M$ yields $S=(M+M^\top)/2$ and $A=(M-M^\top)/2-SS^\top$. This makes the **linear** flow non-expansive. Nonlinear rollouts and Picard convergence still need to be checked. D and E produce $M$ by a second FA correspondence with coefficient-space queries and keys generated from known system metadata once per rollout. They test coefficient conditioning. They do not infer unknown physics from demonstrations.
 
 ### Architectural comparisons
 
@@ -105,9 +59,9 @@ python scripts/verify_funcattn.py ../FUNCATTN
 | F | Unconstrained | FA + local MLP | F vs C for the dissipative constraint |
 | G | Structured | Static matrix + local MLP | G vs C for state-dependent mixing |
 
-For G, a single trainable matrix shared across heads replaces the query/key correspondence. Its spatial assignments and values remain input-dependent. The C versus G comparison isolates the correspondence solve. For 0, setting $A=0$ preserves the identity skip. With one correction it gives Heun's method. To isolate exponential propagation with $A$ still present, compare the ordinary and exponential trapezoidal schemes.
+For G, a trainable matrix replaces the dynamic correspondence and the value network remains. For 0, setting $A=0$ preserves the identity skip. With one correction it gives Heun's method. To isolate exponential propagation with $A$ still present, compare the ordinary and exponential trapezoidal schemes.
 
-The low-data suite also includes compact **FNO**, **FA** and **SSNO** controls. FNO uses two Fourier convolution blocks with explicit real sine/cosine transforms. FA uses two adaptive attention blocks with independent weights, reused across physical steps. Both predict a scaled residual on field samples. The SSNO-style control uses a shared frequency network, a dissipative complex symbol, a local reaction, masked de-aliased products and integrating-factor RK4. These are budget-matched implementations for this protocol. Published configurations and training recipes differ.
+The low-data suite also includes compact **FNO**, **FA** and **SSNO** controls. FNO uses two Fourier convolution blocks with explicit real sine/cosine transforms. FA uses two adaptive soft-basis attention blocks. Both predict a scaled residual on field samples. The SSNO-style control uses a shared frequency network, a dissipative complex symbol, a local reaction, masked de-aliased products and integrating-factor RK4. These are budget-matched implementations for this protocol. Published configurations and training recipes differ.
 
 ### Exact parameter matching
 
@@ -116,7 +70,7 @@ fa-prop count --params 16384 --modes 17
 fa-prop count --dim 2 --varying --params 16384 --modes 25
 ```
 
-The builder counts the basis, generator, attention and all other trainable tensors. It solves for three dense hidden widths and an optional third hidden bias to spend the remaining budget. This adjusts the local MLP, the attention readout for B, the readout for FNO and FA, or the reaction network for SSNO. All of these weights participate in prediction. There are no unused padding tensors. Construction fails before training if an exact fit is unavailable. Increase the budget or lower the number of modes in that case.
+The builder counts the basis, generator, attention and all other trainable tensors. It solves for three dense hidden widths and an optional third hidden bias to spend the remaining budget. This adjusts the local MLP, the value branch for B, the readout for FNO and FA, or the reaction network for SSNO. All of these weights participate in prediction. There are no unused padding tensors. Construction fails before training if an exact fit is unavailable. Increase the budget or lower the number of modes in that case.
 
 The preflight report prints component counts and adjusted widths. Matching trainable capacity changes branch widths and does not equate computation. Compare the recorded runtime and network calls as well.
 
