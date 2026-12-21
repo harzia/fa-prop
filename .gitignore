@@ -10,3 +10,5 @@ datasets/
 runs/
 *.npz
 *.pt
+pytest-of-*/
+torchinductor_*/

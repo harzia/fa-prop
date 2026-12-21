@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fa-prop"
+version = "0.1.0"
+requires-python = ">=3.10"
+description = "Parameter-matched functional propagator experiments for PDE evolution"
+dependencies = ["numpy>=1.24", "torch>=2.3"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+plot = ["matplotlib>=3.7"]
+
+[project.scripts]
+fa-prop = "faprop.cli:main"
+
+[tool.setuptools]
+packages = ["faprop"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
