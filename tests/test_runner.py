@@ -139,3 +139,64 @@ def test_training_checkpoints_and_frozen_sweeps(tmp_path):
     assert ckpt.read_bytes() == before
     with pytest.raises(SystemExit):
         main([*args, "--lr", "0.009"])
+
+
+def test_fa_configs_and_old_checkpoint_loading(tmp_path):
+    from faprop.data import Dataset
+    from faprop.experiments import load_trial
+
+    path = str(tmp_path / "data.npz")
+    main(
+        [
+            "data",
+            path,
+            "--steps",
+            "2",
+            "--size",
+            "32",
+            "--train",
+            "3",
+            "--val",
+            "1",
+            "--test",
+            "1",
+            "--horizon",
+            "0.2",
+        ]
+    )
+    out = tmp_path / "trials"
+    args = [
+        "train",
+        path,
+        "--out",
+        str(out),
+        "--device",
+        "cpu",
+        "--models",
+        "C",
+        "--updates",
+        "1",
+        "--params",
+        "4096",
+        "--modes",
+        "7",
+    ]
+    main([*args, "--fa-heads", "2", "--fa-basis", "11"])
+    (row,) = records(out)
+    assert (
+        row["fa_impl"] == "funcattn"
+        and row["fa_heads"] == "2"
+        and row["fa_basis"] == "11"
+    )
+    main([*args, "--fa-impl", "legacy"])
+    (legacy,) = records(out)
+    assert legacy["checkpoint"] != row["checkpoint"]
+    old = torch.load(legacy["checkpoint"], weights_only=True)
+    for key in ("fa_impl", "fa_heads", "fa_basis"):
+        del old["trial"][key]
+    torch.save(old, tmp_path / "v01.pt")
+    model, trial, _ = load_trial(
+        tmp_path / "v01.pt", Dataset(path), torch.device("cpu")
+    )
+    assert trial.fa_impl == "legacy"
+    assert model.attention is None and hasattr(model, "qk")

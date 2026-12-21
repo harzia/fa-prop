@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fa-prop"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.10"
 description = "Parameter-matched functional propagator experiments for PDE evolution"
 dependencies = ["numpy>=1.24", "torch>=2.3"]
@@ -18,6 +18,9 @@ fa-prop = "faprop.cli:main"
 
 [tool.setuptools]
 packages = ["faprop"]
+
+[tool.setuptools.package-data]
+faprop = ["FUNCATTN_LICENSE.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

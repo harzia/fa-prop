@@ -43,7 +43,7 @@ python -m faprop train "$fixed" "${fit[@]}" --models 0 A B C F G --out "$root/ar
 python -m faprop train "$varied" "${fit[@]}" --models A C D E --out "$root/systems"
 python -m faprop train "$fixed" "${fit[@]}" --suite solvers --out "$root/solvers"
 python -m faprop train "$fixed" "${fit[@]}" --suite low-data --sizes "${sizes[@]}" --out "$root/low-data"
-checkpoints=("$root"/architecture/C-*/best.pt)
+checkpoints=("$root"/architecture/C-*-funcattn-hauto-bauto/best.pt)
 python -m faprop sweep "$fixed" "${checkpoints[@]}" "${grid[@]}" --out "$root/refinement"
 python -m faprop sweep "$fixed" "${checkpoints[@]}" --equal-calls 24 --out "$root/equal-calls"
 python -m faprop sweep "$fixed" "${checkpoints[@]}" --native --resolutions "$resolution" "$((2*resolution))" --out "$root/meshes"
