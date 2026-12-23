@@ -13,6 +13,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .spatial import periodic_weights
+
 EQUATIONS = ("heat", "advection", "burgers", "allen-cahn", "kdv", "ns2d")
 TRAIN_NU = (0.01, 0.03, 0.05, 0.07)
 HELD_OUT_NU = (0.02, 0.06, 0.09)
@@ -164,12 +166,14 @@ class Batch:
     u: torch.Tensor  # (trajectories, frames including t=0, points)
     x: torch.Tensor  # (points, dimension)
     nu: torch.Tensor  # (trajectories,)
+    weights: torch.Tensor | None = None  # nonuniform observation mesh only
 
     def select(self, index):
-        return Batch(self.u[index], self.x, self.nu[index])
+        return Batch(self.u[index], self.x, self.nu[index], self.weights)
 
     def to(self, device):
-        return Batch(self.u.to(device), self.x.to(device), self.nu.to(device))
+        weights = None if self.weights is None else self.weights.to(device)
+        return Batch(self.u.to(device), self.x.to(device), self.nu.to(device), weights)
 
 
 class Dataset:
@@ -182,7 +186,7 @@ class Dataset:
                 if k in data
             }
 
-    def sample(self, split, resolution, irregular=False, count=None):
+    def sample(self, split, resolution, irregular=False, count=None, *, mesh_seed=298):
         """Same underlying trajectory for every resolution. One point per equal cell."""
         n, dim = self.spec.size, self.spec.dim
         if resolution < 1 or n % resolution:
@@ -194,7 +198,7 @@ class Dataset:
                 raise ValueError(
                     "Irregular observations require a finer reference grid"
                 )
-            rng = np.random.default_rng([self.spec.seed, resolution, 298])
+            rng = np.random.default_rng([self.spec.seed, resolution, mesh_seed])
             coords += rng.integers(0, stride, size=coords.shape)
         index = np.ravel_multi_index(coords.T, (n,) * dim)
         x = torch.tensor(coords * (2 * math.pi / n), dtype=torch.float32)
@@ -203,4 +207,14 @@ class Dataset:
             raise ValueError(
                 f"Requested {count} trajectories from {split} with {len(u)}"
             )
-        return Batch(u[:count].index_select(-1, torch.from_numpy(index)), x, nu[:count])
+        weights = None
+        if irregular:
+            # In 2D the sampler draws exactly one point per equal-area cell.
+            weights = (
+                periodic_weights(x)
+                if dim == 1
+                else x.new_full((len(x),), (math.tau / resolution) ** dim)
+            )
+        return Batch(
+            u[:count].index_select(-1, torch.from_numpy(index)), x, nu[:count], weights
+        )

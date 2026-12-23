@@ -12,9 +12,10 @@ from pathlib import Path
 import torch
 
 from .data import Dataset
-from .models import BASELINES, VARIANTS, build_model
+from .models import BASELINES, VARIANTS, AttentionConfig, build_model
 from .networks import count
 from .solvers import SOLVERS, calls_per_step
+from .spatial import fourier_transfer, uniform_grid
 
 
 @dataclass(frozen=True)
@@ -32,12 +33,20 @@ class Trial:
     batch: int
     lr: float
     validate_every: int
+    attention: AttentionConfig | None = None
+    integration_resolution: int | None = None
+    quadrature: str = "auto"
+    projection_ridge: float = 1e-6
+    mesh_seed: int = 298
+    fourier_transfer: bool = False
 
     @property
     def slug(self):
+        a = self.attention
+        suffix = f"-fa{a.rank}-{a.prior}-{a.init}-{a.norm}-{a.ridge}" if a else ""
         return (
             f"{self.model}-{self.method}-m{self.m}-k{self.steps}-n{self.size}"
-            f"-r{self.resolution}-p{self.params}-s{self.seed}"
+            f"-r{self.resolution}-modes{self.modes}-p{self.params}-s{self.seed}{suffix}"
         )
 
     def nfe(self):
@@ -73,6 +82,10 @@ def make_trial(**kwargs):
 
 
 def check_grid(cfg, spec):
+    if cfg.projection_ridge < 0 or not math.isfinite(cfg.projection_ridge):
+        raise ValueError("Projection ridge must be finite and nonnegative")
+    if cfg.quadrature not in ("auto", "uniform") or cfg.mesh_seed < 0:
+        raise ValueError("Invalid mesh seed or quadrature")
     if cfg.resolution <= 0 or spec.size % cfg.resolution:
         raise ValueError(f"Resolution must divide {spec.size}")
     if cfg.model in VARIANTS or cfg.model == "FNO":
@@ -89,18 +102,40 @@ def check_grid(cfg, spec):
 def initialize(cfg, spec, device):
     check_grid(cfg, spec)
     torch.manual_seed(cfg.seed)
-    return build_model(cfg.model, spec.dim, cfg.modes, cfg.params, spec.varying).to(
-        device
-    )
+    return build_model(
+        cfg.model,
+        spec.dim,
+        cfg.modes,
+        cfg.params,
+        spec.varying,
+        attention=cfg.attention or AttentionConfig(),
+    ).to(device)
 
 
 def predict(model, data, cfg, horizon, diagnostics=False):
     options = {}
+    x, u0 = data.x, data.u[:, 0]
+    internal = cfg.integration_resolution
+    weights = data.weights if cfg.quadrature == "auto" else None
     if cfg.model in VARIANTS:
         options = {"method": cfg.method, "m": cfg.m, "diagnostics": diagnostics}
-    return model(
-        data.u[:, 0], data.x, data.nu, horizon / cfg.steps, cfg.steps, **options
-    )
+    if cfg.fourier_transfer:
+        grid, encode, decode = fourier_transfer(
+            x, internal, cfg.modes, weights, cfg.projection_ridge
+        )
+        path, defects = model(
+            u0 @ encode.T, grid, data.nu, horizon / cfg.steps, cfg.steps, **options
+        )
+        return path @ decode.T, defects
+    if cfg.model in VARIANTS:
+        if data.weights is not None:
+            options["weights"] = weights
+            options["projection_ridge"] = cfg.projection_ridge
+        if internal is not None and (
+            data.weights is not None or internal != cfg.resolution
+        ):
+            options["integration_x"] = uniform_grid(internal, x.size(1), x)
+    return model(u0, x, data.nu, horizon / cfg.steps, cfg.steps, **options)
 
 
 def aligned(prediction, target):
@@ -262,7 +297,20 @@ def load_trial(path, data, device):
     saved = torch.load(path, map_location="cpu", weights_only=True)
     if saved["dataset"] != asdict(data.spec):
         raise ValueError(f"{path} and reference dataset specifications differ")
-    cfg = Trial(**saved["trial"])
+    fields = dict(saved["trial"])
+    if "attention" not in fields:
+        # Checkpoints predating configurable FA always used a zero-centered
+        # ridge with at most sixteen features, including in two dimensions.
+        if (
+            fields["model"] in VARIANTS
+            and VARIANTS[fields["model"]].interaction == "fa"
+        ):
+            fields["attention"] = AttentionConfig(
+                rank=min(16, fields["modes"]), prior="zero"
+            )
+    elif fields["attention"] is not None:
+        fields["attention"] = AttentionConfig(**fields["attention"])
+    cfg = Trial(**fields)
     model = initialize(cfg, data.spec, device)
     if saved["param_count"] != count(model):
         raise ValueError("Checkpoint and model parameter budgets differ")
@@ -277,13 +325,29 @@ def score_trial(path, data, device, grid=None):
     settings = [(train, False)] if grid is None else grid(train)
     for cfg, irregular in settings:
         check_grid(cfg, data.spec)
-        if irregular and cfg.model in ("SSNO", "FNO"):
-            raise ValueError("FFT controls require a uniform input mesh")
+        if irregular and cfg.model in ("SSNO", "FNO") and not cfg.fourier_transfer:
+            raise ValueError(
+                "FFT controls require a uniform input mesh. Use --fourier-transfer."
+            )
+        if cfg.fourier_transfer and (
+            not irregular or cfg.integration_resolution is None
+        ):
+            raise ValueError(
+                "Fourier transfer requires irregular observations and the training grid"
+            )
+        uses_grid = cfg.model in VARIANTS or cfg.fourier_transfer
+        quadrature = "uniform"
+        if irregular and cfg.quadrature == "auto":
+            quadrature = "periodic" if data.spec.dim == 1 else "cell"
+        grid_name = "fixed" if cfg.integration_resolution is not None else "observed"
         for split in ("test", "ood"):
             if split not in data.splits:
                 continue
-            batch = data.sample(split, cfg.resolution, irregular=irregular)
+            batch = data.sample(
+                split, cfg.resolution, irregular=irregular, mesh_seed=cfg.mesh_seed
+            )
             metrics = evaluate(model, batch, cfg, data.spec.horizon, device)
+            fa = train.attention
             yield dict(
                 equation=data.spec.equation,
                 varying=data.spec.varying,
@@ -292,6 +356,11 @@ def score_trial(path, data, device, grid=None):
                 model=cfg.model,
                 params=train.params,  # count was checked before freezing the weights
                 modes=cfg.modes,
+                fa_rank=fa.rank if fa else None,
+                fa_prior=fa.prior if fa else None,
+                fa_norm=fa.norm if fa else None,
+                fa_ridge=fa.ridge if fa else None,
+                fa_init=fa.init if fa else None,
                 size=cfg.size,
                 seed=cfg.seed,
                 updates=cfg.updates,
@@ -304,6 +373,16 @@ def score_trial(path, data, device, grid=None):
                 horizon=data.spec.horizon,
                 resolution=cfg.resolution,
                 irregular=irregular,
+                mesh_seed=cfg.mesh_seed if irregular else None,
+                fourier_transfer=cfg.fourier_transfer,
+                integration_resolution=(cfg.integration_resolution or cfg.resolution)
+                if uses_grid
+                else None,
+                integration_grid=grid_name if uses_grid else None,
+                quadrature=quadrature if uses_grid else None,
+                projection_ridge=cfg.projection_ridge
+                if uses_grid and irregular
+                else 0.0,
                 method=cfg.method,
                 K=cfg.steps,
                 m=cfg.m,

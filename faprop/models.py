@@ -18,6 +18,36 @@ class Variant:
     local: bool
 
 
+@dataclass(frozen=True)
+class AttentionConfig:
+    """Correspondence settings for the nonlinear branch only."""
+
+    rank: int | None = None
+    prior: str = "identity"
+    ridge: float = 0.02
+    norm: str = "none"
+    init: str = "independent"
+
+    def resolve_rank(self, dim, modes):
+        rank = (
+            self.rank if self.rank is not None else min(64 if dim == 2 else 16, modes)
+        )
+        if not 1 <= rank <= modes:
+            raise ValueError("FA rank must be between 1 and the mode count")
+        if self.prior not in ("zero", "identity") or self.init not in (
+            "independent",
+            "matched",
+        ):
+            raise ValueError("Unknown FA prior or initialization")
+        if not math.isfinite(self.ridge) or self.ridge <= 0:
+            raise ValueError("FA ridge must be finite and positive")
+        if self.norm not in ("none", "layer", "rms") or (
+            self.norm == "layer" and rank == 1
+        ):
+            raise ValueError("Invalid FA normalization for this rank")
+        return rank
+
+
 VARIANTS = {
     "0": Variant("zero", "fa", True),
     "A": Variant("structured", "none", True),
@@ -27,6 +57,7 @@ VARIANTS = {
     "E": Variant("system", "fa", True),
     "F": Variant("free", "fa", True),
     "G": Variant("structured", "static", True),
+    "H": Variant("structured", "coordinates", True),
 }
 BASELINES = ("FNO", "FA", "SSNO")
 
@@ -64,17 +95,32 @@ class Generator(nn.Module):
 
 
 class Propagator(nn.Module):
-    def __init__(self, name: str, dim: int, modes: int, budget: int, varying: bool):
+    def __init__(
+        self,
+        name: str,
+        dim: int,
+        modes: int,
+        budget: int,
+        varying: bool,
+        attention: AttentionConfig = AttentionConfig(),
+    ):
         super().__init__()
         self.variant = spec = VARIANTS[name]
         self.varying = varying
         width = max(8, math.isqrt(budget) // 5)
-        rank = min(16, modes)
+        self.attention = attention
         self.basis = PeriodicBasis(modes, dim)
-        self.generator = Generator(spec.generator, modes, rank)
+        # Varying the nonlinear rank must leave the system generator unchanged.
+        self.generator = Generator(spec.generator, modes, min(16, modes))
         features = dim + 1 + int(varying)  # u, gradient, optional system coefficient
-        if spec.interaction == "fa":
+        if spec.interaction in ("fa", "coordinates"):
+            rank = attention.resolve_rank(dim, modes)
             self.qk = mlp(features + 2 * dim, 2 * rank, width, width)
+            if attention.init == "matched":
+                # Equal at initialization, independently trainable thereafter.
+                with torch.no_grad():
+                    for param in self.qk[-1].parameters():
+                        param[:rank].copy_(param[rank:])
         if spec.interaction == "static":
             self.mix = nn.Parameter(torch.eye(modes))
         if spec.interaction != "none":
@@ -85,7 +131,25 @@ class Propagator(nn.Module):
         if spec.local:
             self.local = matched_mlp(self, features, 1, budget)
 
-    def force(self, c: Tensor, mesh: Frame, nu: Tensor | None) -> Tensor:
+    def _correspondence(self, features, mesh):
+        pos = mesh.features.expand(len(features), -1, -1)
+        qk = self.qk(torch.cat([features, pos], -1))
+        q, k = (mesh.project @ qk).chunk(2, -1)
+        a = self.attention
+        return correspondence(q, k, ridge=a.ridge, prior=a.prior, norm=a.norm)
+
+    def _coordinate_mix(self, mesh, nu):
+        # Same network as C. Replace (u, grad u) by a fixed periodic field
+        # and its gradient so the correspondence cannot see the evolving state.
+        co, si = mesh.features.chunk(2, -1)
+        field = (co.square() - si.square()).sum(-1, keepdim=True)
+        features = torch.cat([field, -4 * co * si], -1) / math.sqrt(co.size(-1))
+        features = features.expand(1 if nu is None else len(nu), -1, -1)
+        return self._correspondence(add_context(features, nu), mesh)
+
+    def force(
+        self, c: Tensor, mesh: Frame, nu: Tensor | None, fixed_mix=None
+    ) -> Tensor:
         # c: [B,k,1]. All transforms operate on the same spatial frame.
         u = mesh.phi @ c
         du = torch.einsum("dnk,bk->bnd", mesh.grad, c[..., 0])
@@ -96,10 +160,9 @@ class Propagator(nn.Module):
         if self.variant.interaction == "none":
             return result
         if self.variant.interaction == "fa":
-            pos = mesh.features.expand(len(c), -1, -1)
-            qk = self.qk(torch.cat([features, pos], -1))
-            q, k = (mesh.project @ qk).chunk(2, -1)
-            mix = correspondence(q, k)
+            mix = self._correspondence(features, mesh)
+        elif self.variant.interaction == "coordinates":
+            mix = self._coordinate_mix(mesh, nu) if fixed_mix is None else fixed_mix
         else:
             mix = self.mix
         return result + mix @ (mesh.project @ self.value(features))
@@ -116,30 +179,56 @@ class Propagator(nn.Module):
         diagnostics: bool = False,
         weights: Tensor | None = None,
         query: Tensor | None = None,
+        integration_x: Tensor | None = None,
+        projection_ridge: float = 0.0,
     ):
         """u0 [B,N], x [N,d], nu [B]. Returns [B,steps,N_out] and defects."""
-        mesh = self.basis(x, weights)
-        c0 = mesh.project @ u0.unsqueeze(-1)
+        observation = self.basis(x, weights, ridge=projection_ridge)
+        c0 = observation.project @ u0.unsqueeze(-1)
+        mesh = observation if integration_x is None else self.basis(integration_x)
         A = self.generator(nu)
         context = nu if self.varying else None
+        fixed_mix = (
+            self._coordinate_mix(mesh, context)
+            if self.variant.interaction == "coordinates"
+            else None
+        )
         path, defects = integrate(
             c0,
             A,
-            lambda z: self.force(z, mesh, context),
+            lambda z: self.force(z, mesh, context, fixed_mix),
             h,
             steps,
             method,
             m,
             diagnostics,
         )
-        decode = mesh.phi if query is None else self.basis.evaluate(query)
+        decode = observation.phi if query is None else self.basis.evaluate(query)
         return path[..., 0] @ decode.T, defects
 
 
-def build_model(name: str, dim=1, modes=17, budget=16384, varying=False):
+def spatial_budget(dim, modes=None, budget=None):
+    """Common defaults for direct use, training, and parameter preflight."""
+    if modes is None:
+        modes = 81 if dim == 2 else 17
+    if budget is None:
+        budget = 65536 if dim == 2 else 16384
+    return modes, budget
+
+
+def build_model(
+    name: str,
+    dim=1,
+    modes=None,
+    budget=None,
+    varying=False,
+    *,
+    attention: AttentionConfig = AttentionConfig(),
+):
     """One real-scalar budget for every model, including the learned basis."""
+    modes, budget = spatial_budget(dim, modes, budget)
     if name in VARIANTS:
-        model = Propagator(name, dim, modes, budget, varying)
+        model = Propagator(name, dim, modes, budget, varying, attention)
     elif name in BASELINES:
         from .baselines import baseline
 

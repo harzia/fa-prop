@@ -10,7 +10,7 @@ import torch
 
 from .data import EQUATIONS, Dataset, DataSpec, generate
 from .experiments import fit, make_trial, score_trial, validate_data, write_report
-from .models import BASELINES, VARIANTS, build_model
+from .models import BASELINES, VARIANTS, AttentionConfig, build_model, spatial_budget
 from .networks import count
 from .solvers import SOLVERS
 
@@ -18,16 +18,37 @@ ALL_MODELS = (*VARIANTS, *BASELINES)
 SUITES = {
     "architecture": tuple(VARIANTS),
     "solvers": ("C",),
-    "low-data": ("FNO", "FA", "SSNO", "A", "B", "C"),
+    "low-data": ("FNO", "FA", "SSNO", "A", "B", "C", "G"),
 }
 
 
 def add_models(p):
     p.add_argument("--models", nargs="+", choices=ALL_MODELS)
-    p.add_argument("--modes", type=int, default=17)
+    p.add_argument("--modes", type=int, help="retained modes (17 in 1D, 81 in 2D)")
+    p.add_argument("--params", type=int, help="exact budget (16384 in 1D, 65536 in 2D)")
     p.add_argument(
-        "--params", type=int, default=16384, help="exact trainable real scalar count"
+        "--fa-rank",
+        type=int,
+        help="nonlinear Q/K width (16 in 1D, 64 in 2D, capped by modes)",
     )
+    p.add_argument("--fa-prior", choices=("identity", "zero"), default="identity")
+    p.add_argument(
+        "--fa-init", choices=("independent", "matched"), default="independent"
+    )
+    p.add_argument("--fa-norm", choices=("none", "rms", "layer"), default="none")
+    p.add_argument("--fa-ridge", type=float, default=0.02)
+
+
+def model_options(args, dim):
+    modes, budget = spatial_budget(dim, args.modes, args.params)
+    attention = AttentionConfig(
+        rank=args.fa_rank,
+        prior=args.fa_prior,
+        ridge=args.fa_ridge,
+        norm=args.fa_norm,
+        init=args.fa_init,
+    )
+    return modes, budget, replace(attention, rank=attention.resolve_rank(dim, modes))
 
 
 def add_runtime(p):
@@ -105,6 +126,32 @@ def parser():
     p.add_argument("--resolutions", type=int, nargs="+")
     p.add_argument("--irregular", action="store_true", help="sample a point per cell")
     p.add_argument(
+        "--fourier-transfer",
+        action="store_true",
+        help="explicitly resample irregular inputs and outputs for uniform-grid comparisons",
+    )
+    p.add_argument(
+        "--mesh-seeds", type=int, nargs="+", help="jitter seeds (default 298)"
+    )
+    p.add_argument(
+        "--integration-grid",
+        choices=("training", "observed"),
+        default="training",
+        help="mesh for nonlinear propagator evaluations",
+    )
+    p.add_argument(
+        "--quadrature",
+        choices=("auto", "uniform"),
+        default="auto",
+        help="auto uses 1D periodic trapezoids or 2D cell area on jittered grids",
+    )
+    p.add_argument(
+        "--projection-ridge",
+        type=float,
+        default=1e-6,
+        help="ridge for irregular observations only",
+    )
+    p.add_argument(
         "--native",
         action="store_true",
         help="keep each checkpoint's original integrator and refinement count",
@@ -113,6 +160,7 @@ def parser():
 
 
 def plan(args, spec):
+    modes, budget, attention = model_options(args, spec.dim)
     methods = (
         [args.method]
         if args.method
@@ -134,8 +182,11 @@ def plan(args, spec):
     for name, method, n, seed in product(models, methods, sizes, args.seeds):
         cfg = make_trial(
             model=name,
-            params=args.params,
-            modes=args.modes,
+            params=budget,
+            modes=modes,
+            attention=attention
+            if name in VARIANTS and VARIANTS[name].interaction in ("fa", "coordinates")
+            else None,
             resolution=resolution,
             steps=spec.steps if args.steps is None else args.steps,
             method=method,
@@ -153,6 +204,10 @@ def plan(args, spec):
 
 
 def sweep_grid(args, train):
+    if args.mesh_seeds and not args.irregular:
+        raise ValueError("--mesh-seeds requires --irregular")
+    if args.mesh_seeds and len(set(args.mesh_seeds)) != len(args.mesh_seeds):
+        raise ValueError("Specify distinct mesh seeds")
     if args.native and (args.refinements or args.equal_calls is not None):
         raise ValueError("--native keeps the original refinement settings")
     if args.equal_calls is not None and (args.steps or args.refinements):
@@ -172,7 +227,9 @@ def sweep_grid(args, train):
                 args.steps or [4, 8, 16, 32, 64], args.refinements or [0, 1, 2, 4, 8]
             )
         )
-    for r, (k, m) in product(args.resolutions or [train.resolution], pairs):
+    for r, (k, m), mesh_seed in product(
+        args.resolutions or [train.resolution], pairs, args.mesh_seeds or [298]
+    ):
         if min(k, r) < 1 or m < 0:
             raise ValueError("Need positive K, resolution and nonnegative m")
         yield (
@@ -181,16 +238,23 @@ def sweep_grid(args, train):
                 steps=k,
                 m=m,
                 resolution=r,
+                integration_resolution=train.resolution
+                if args.integration_grid == "training"
+                else None,
+                quadrature=args.quadrature,
+                projection_ridge=args.projection_ridge,
+                mesh_seed=mesh_seed,
+                fourier_transfer=args.fourier_transfer,
                 method=train.method if args.native else "picard",
             ),
             args.irregular,
         )
 
 
-def audit(names, dim, modes, params, varying):
+def audit(names, dim, modes, params, varying, attention):
     print("model  parameters  tuned hidden widths   third bias   counts by component")
     for name in names:
-        model = build_model(name, dim, modes, params, varying)
+        model = build_model(name, dim, modes, params, varying, attention=attention)
         parts = {key: count(module) for key, module in model.named_children()}
         parts.update(
             {key: p.numel() for key, p in model.named_parameters(recurse=False)}
@@ -212,8 +276,9 @@ def run(args):
         print(args.path, json.dumps(asdict(spec)))
         return
     if args.command == "count":
+        modes, budget, attention = model_options(args, args.dim)
         audit(
-            args.models or ALL_MODELS, args.dim, args.modes, args.params, args.varying
+            args.models or ALL_MODELS, args.dim, modes, budget, args.varying, attention
         )
         return
 
@@ -228,12 +293,14 @@ def run(args):
         trials = plan(args, data.spec)
         for trial in trials:
             validate_data(trial, data)
+        modes, budget, attention = model_options(args, data.spec.dim)
         audit(
             dict.fromkeys(t.model for t in trials),
             data.spec.dim,
-            args.modes,
-            args.params,
+            modes,
+            budget,
             data.spec.varying,
+            attention,
         )
         paths = (fit(trial, data, args.out, device) for trial in trials)
         grid = None

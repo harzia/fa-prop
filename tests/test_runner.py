@@ -34,7 +34,8 @@ def test_suites():
         ["train", "data.npz", "--out", "runs", "--suite", "low-data"]
     )
     grid = plan(low, DataSpec())
-    assert len(grid) == 30
+    assert len(grid) == 35
+    assert {t.model for t in grid} == {"A", "B", "C", "G", "FA", "FNO", "SSNO"}
     assert {t.size for t in grid} == {5, 10, 25, 50, 100}
 
 

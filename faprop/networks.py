@@ -68,12 +68,34 @@ def matched_mlp(owner: nn.Module, inputs: int, outputs: int, budget: int):
     )
 
 
-def correspondence(q: Tensor, k: Tensor, ridge: float = 0.02) -> Tensor:
-    """Ridge map Q K^T (K K^T + ridge I)^-1 in coefficient space."""
-    if ridge <= 0:
-        raise ValueError("ridge must be positive")
+def correspondence(
+    q: Tensor, k: Tensor, ridge: float = 0.02, *, prior="zero", norm="none"
+) -> Tensor:
+    """Fit Q ≈ M K with a ridge penalty on M or on M - I.
+
+    Normalize each projected mode over features. No learned affine parameters
+    are introduced. The generator and standalone FA keep the zero prior.
+    """
+    if not math.isfinite(ridge) or ridge <= 0:
+        raise ValueError("ridge must be finite and positive")
+    if prior not in ("zero", "identity"):
+        raise ValueError("Unknown correspondence prior")
+    if norm not in ("none", "rms", "layer"):
+        raise ValueError("Unknown Q/K normalization")
+    if norm != "none":
+
+        def normalize(t):
+            if norm == "layer":
+                t = t - t.mean(dim=-1, keepdim=True)
+            return t * torch.rsqrt(t.square().mean(dim=-1, keepdim=True) + 1e-5)
+
+        q, k = normalize(q), normalize(k)
+    if prior == "identity" and q.size(-2) != k.size(-2):
+        raise ValueError("Identity prior requires equal input and output modes")
     identity = torch.eye(k.size(-2), device=k.device, dtype=k.dtype)
-    return torch.linalg.solve(k @ k.mT + ridge * identity, k @ q.mT).mT
+    target = q - k if prior == "identity" else q
+    update = torch.linalg.solve(k @ k.mT + ridge * identity, k @ target.mT).mT
+    return identity + update if prior == "identity" else update
 
 
 def add_context(x: Tensor, nu: Tensor | None) -> Tensor:
